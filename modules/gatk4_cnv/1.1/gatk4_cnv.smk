@@ -149,15 +149,19 @@ for _name, _members in (CFG["panels"] or {}).items():
         "members": [(r["seq_type"], r["genome_build"], r["sample_id"]) for r in _rows],
     }
 
-# Panels built: every declared panel a sample is denoised against, with all its members.
+# Panels built: every declared panel a sample is denoised against, with all its members. A genome-mode sample may use a
+# genome-mode panel of another seq_type at its build: its bins and panel come from the panel's <seq_type>--<build>/bin<N>,
+# so they share the one bin_length of the run.
 _GC_PANELS = {}
+_GC_INTERVAL_SEQ = {}
 _GC_RUNS = {"seq_type": [], "genome_build": [], "sample_id": [], "panel": []}
 for _sid, _panel in (CFG["denoise"] or {}).items():
     _row = _gatk4_cnv_sample_row(_sid, "denoise")
     if _panel not in _GC_DECLARED:
         sys.exit(f"gatk4_cnv: denoise {_sid!r} names panel {_panel!r}, which is not defined.")
     _decl = _GC_DECLARED[_panel]
-    if _decl["seq_type"] != _row["seq_type"]:
+    _cross = _decl["seq_type"] != _row["seq_type"]
+    if _cross and not (_gatk4_cnv_mode(_row["seq_type"]) == "genome" and _decl["mode"] == "genome"):
         sys.exit(f"gatk4_cnv: {_sid!r} is {_row['seq_type']} but panel {_panel!r} is {_decl['seq_type']}.")
     if _decl["genome_build"] != _row["genome_build"]:
         sys.exit(f"gatk4_cnv: {_sid!r} is {_row['genome_build']} but panel {_panel!r} is {_decl['genome_build']}.")
@@ -170,11 +174,13 @@ for _sid, _panel in (CFG["denoise"] or {}).items():
             sys.exit(f"gatk4_cnv: {_sid!r} is capture space {_space!r} but panel {_panel!r} is {_decl['capture_space']!r}.")
         _GC_SPACE[(_row["seq_type"], _row["genome_build"], _sid)] = _space
     _GC_PANELS[_panel] = _decl
+    if _cross:
+        _GC_INTERVAL_SEQ[(_row["seq_type"], _row["genome_build"], _sid)] = _decl["seq_type"]
     _GC_RUNS["seq_type"].append(_row["seq_type"])
     _GC_RUNS["genome_build"].append(_row["genome_build"])
     _GC_RUNS["sample_id"].append(_sid)
     _GC_RUNS["panel"].append(_panel)
-_GC_RUN_PANELS = sorted({(s, b, p) for s, b, p in zip(_GC_RUNS["seq_type"], _GC_RUNS["genome_build"], _GC_RUNS["panel"])})
+_GC_RUN_PANELS = sorted({(_GC_DECLARED[p]["seq_type"], b, p) for b, p in zip(_GC_RUNS["genome_build"], _GC_RUNS["panel"])})
 
 # Intervals and panels are filed under <seq_type>--<build> and the setting that shapes the intervals: capture padding
 # (pad<N>) or genome bin length (bin<N>)
@@ -401,7 +407,8 @@ def _gatk4_cnv_intervals(wildcards):
         return str(rules._gatk4_cnv_preprocess_targets.output.interval_list).format(
             seq_type=wildcards.seq_type, genome_build=wildcards.genome_build, capture_space=_gatk4_cnv_space(wildcards))
     return str(rules._gatk4_cnv_preprocess_intervals.output.interval_list).format(
-        seq_type=wildcards.seq_type, genome_build=wildcards.genome_build)
+        seq_type=_GC_INTERVAL_SEQ.get((wildcards.seq_type, wildcards.genome_build, wildcards.sample_id), wildcards.seq_type),
+        genome_build=wildcards.genome_build)
 
 
 def _gatk4_cnv_annotated(wildcards):
@@ -500,7 +507,8 @@ rule _gatk4_cnv_denoise:
     input:
         counts = str(rules._gatk4_cnv_collect_read_counts.output.counts),
         pon = lambda w: str(rules._gatk4_cnv_create_pon.output.pon).format(
-            seq_type=w.seq_type, genome_build=w.genome_build, tag=_gatk4_cnv_tag(w.seq_type), panel=w.panel)
+            seq_type=_GC_DECLARED[w.panel]["seq_type"], genome_build=w.genome_build,
+            tag=_gatk4_cnv_tag(_GC_DECLARED[w.panel]["seq_type"]), panel=w.panel)
     output:
         std_cr = CFG["dirs"]["denoised"] + "{seq_type}--{genome_build}/{sample_id}--{panel}.standardizedCR.tsv",
         denoised_cr = CFG["dirs"]["denoised"] + "{seq_type}--{genome_build}/{sample_id}--{panel}.denoisedCR.tsv"
