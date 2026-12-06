@@ -612,7 +612,7 @@ rule _gatk4_cnv_correct:
         """)
 
 
-# Capture mode: the corrected profile on the target grid. Per bin: n_called (targets with a denoised ratio, by midpoint),
+# Capture mode, not in the default targets (request outputs/projected explicitly): the corrected profile on the target grid. Per bin: n_called (targets with a denoised ratio, by midpoint),
 # Ratio (their median), MedianRatio (the segment holding most of them; ties to the first), CopyNumber; NA below
 # min_targets_per_bin
 rule _gatk4_cnv_project:
@@ -730,14 +730,6 @@ rule _gatk4_cnv_all:
             zip,
             genome_build = [b for b, p in _GC_RUN_PANELS],
             panel = [p for b, p in _GC_RUN_PANELS]
-        ),
-        expand(
-            str(rules._gatk4_cnv_output_projected.output.grid),
-            zip,
-            seq_type = _GC_CAPTURE_RUNS["seq_type"],
-            genome_build = _GC_CAPTURE_RUNS["genome_build"],
-            sample_id = _GC_CAPTURE_RUNS["sample_id"],
-            panel = _GC_CAPTURE_RUNS["panel"]
         )
 
 
