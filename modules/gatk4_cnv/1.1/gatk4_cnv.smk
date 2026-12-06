@@ -291,13 +291,17 @@ rule _gatk4_cnv_capture_bed:
         bed = reference_files("genomes/{genome_build}/capture_space/{capture_space}.bed")
     output:
         bed = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/targets.bed"
+    log:
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/capture_bed.stderr.log"
     params:
         contigs = lambda w: ",".join(_gatk4_cnv_contigs(w.genome_build))
+    conda:
+        CFG["conda_envs"]["gatk"]
     shell:
         op.as_one_line("""
         awk -F '\\t' -v OFS='\\t' -v c={params.contigs:q}
             'BEGIN {{ n = split(c, a, ","); for (i = 1; i <= n; i++) o[a[i]] = i }} ($1 in o) {{ print o[$1], $1, $2, $3 }}'
-            {input.bed} | sort -k1,1n -k3,3n -k4,4n | cut -f 2-4 > {output.bed}
+            {input.bed} 2> {log.stderr} | sort -k1,1n -k3,3n -k4,4n 2>> {log.stderr} | cut -f 2-4 > {output.bed}
             && test -s {output.bed}
         """)
 
