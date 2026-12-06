@@ -127,6 +127,9 @@ for _name, _members in (CFG["panels"] or {}).items():
     _builds = sorted({r["genome_build"] for r in _rows})
     if len(_builds) != 1:
         sys.exit(f"gatk4_cnv: panel {_name!r} spans genome builds {_builds}.")
+    _seqs = sorted({r["seq_type"] for r in _rows})
+    if len(_seqs) != 1:
+        sys.exit(f"gatk4_cnv: panel {_name!r} spans seq_types {_seqs}.")
     _modes = sorted({_gatk4_cnv_mode(r["seq_type"]) for r in _rows})
     if len(_modes) != 1:
         sys.exit(f"gatk4_cnv: panel {_name!r} mixes modes {_modes}.")
@@ -139,6 +142,7 @@ for _name, _members in (CFG["panels"] or {}).items():
             sys.exit(f"gatk4_cnv: panel {_name!r} spans capture spaces {_spaces}.")
         _space = _spaces[0]
     _GC_DECLARED[_name] = {
+        "seq_type": _seqs[0],
         "genome_build": _builds[0],
         "mode": _modes[0],
         "capture_space": _space,
@@ -153,6 +157,8 @@ for _sid, _panel in (CFG["denoise"] or {}).items():
     if _panel not in _GC_DECLARED:
         sys.exit(f"gatk4_cnv: denoise {_sid!r} names panel {_panel!r}, which is not defined.")
     _decl = _GC_DECLARED[_panel]
+    if _decl["seq_type"] != _row["seq_type"]:
+        sys.exit(f"gatk4_cnv: {_sid!r} is {_row['seq_type']} but panel {_panel!r} is {_decl['seq_type']}.")
     if _decl["genome_build"] != _row["genome_build"]:
         sys.exit(f"gatk4_cnv: {_sid!r} is {_row['genome_build']} but panel {_panel!r} is {_decl['genome_build']}.")
     _mode = _gatk4_cnv_mode(_row["seq_type"])
@@ -168,7 +174,16 @@ for _sid, _panel in (CFG["denoise"] or {}).items():
     _GC_RUNS["genome_build"].append(_row["genome_build"])
     _GC_RUNS["sample_id"].append(_sid)
     _GC_RUNS["panel"].append(_panel)
-_GC_RUN_PANELS = sorted({(b, p) for b, p in zip(_GC_RUNS["genome_build"], _GC_RUNS["panel"])})
+_GC_RUN_PANELS = sorted({(s, b, p) for s, b, p in zip(_GC_RUNS["seq_type"], _GC_RUNS["genome_build"], _GC_RUNS["panel"])})
+
+# Intervals and panels are filed under <seq_type>--<build> and the setting that shapes the intervals: capture padding
+# (pad<N>) or genome bin length (bin<N>)
+_GC_PAD = "pad" + str(_GC_CAPTURE["padding"])
+_GC_BIN = "bin" + str(_GC_BIN_LENGTH)
+
+
+def _gatk4_cnv_tag(seq_type):
+    return _GC_PAD if _gatk4_cnv_mode(seq_type) == "capture" else _GC_BIN
 _GC_CAPTURE_RUNS = {k: [v for v, s in zip(_GC_RUNS[k], _GC_RUNS["seq_type"]) if _gatk4_cnv_mode(s) == "capture"] for k in _GC_RUNS}
 
 
@@ -217,9 +232,9 @@ rule _gatk4_cnv_preprocess_intervals:
         fai = reference_files("genomes/{genome_build}/genome_fasta/genome.fa.fai"),
         dict = reference_files("genomes/{genome_build}/genome_fasta/genome.dict")
     output:
-        interval_list = CFG["dirs"]["intervals"] + "{genome_build}/preprocessed.interval_list"
+        interval_list = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/" + _GC_BIN + "/preprocessed.interval_list"
     log:
-        stderr = CFG["logs"]["intervals"] + "{genome_build}/preprocess_intervals.stderr.log"
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/" + _GC_BIN + "/preprocess_intervals.stderr.log"
     params:
         contigs = lambda w: " ".join(f"-L {c}" for c in _gatk4_cnv_contigs(w.genome_build)),
         bin_length = CFG["options"]["bin_length"],
@@ -250,9 +265,9 @@ rule _gatk4_cnv_annotate_intervals:
         fasta = reference_files("genomes/{genome_build}/genome_fasta/genome.fa"),
         dict = reference_files("genomes/{genome_build}/genome_fasta/genome.dict")
     output:
-        annotated = CFG["dirs"]["intervals"] + "{genome_build}/annotated.tsv"
+        annotated = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/" + _GC_BIN + "/annotated.tsv"
     log:
-        stderr = CFG["logs"]["intervals"] + "{genome_build}/annotate_intervals.stderr.log"
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/" + _GC_BIN + "/annotate_intervals.stderr.log"
     conda:
         CFG["conda_envs"]["gatk"]
     threads:
@@ -275,7 +290,7 @@ rule _gatk4_cnv_capture_bed:
     input:
         bed = reference_files("genomes/{genome_build}/capture_space/{capture_space}.bed")
     output:
-        bed = CFG["dirs"]["intervals"] + "{genome_build}/capture/{capture_space}/targets.bed"
+        bed = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/targets.bed"
     params:
         contigs = lambda w: ",".join(_gatk4_cnv_contigs(w.genome_build))
     shell:
@@ -295,9 +310,9 @@ rule _gatk4_cnv_preprocess_targets:
         fai = reference_files("genomes/{genome_build}/genome_fasta/genome.fa.fai"),
         dict = reference_files("genomes/{genome_build}/genome_fasta/genome.dict")
     output:
-        interval_list = CFG["dirs"]["intervals"] + "{genome_build}/capture/{capture_space}/targets.interval_list"
+        interval_list = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/targets.interval_list"
     log:
-        stderr = CFG["logs"]["intervals"] + "{genome_build}/capture/{capture_space}/preprocess_targets.stderr.log"
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/preprocess_targets.stderr.log"
     params:
         bin_length = _GC_CAPTURE["bin_length"],
         padding = _GC_CAPTURE["padding"]
@@ -326,9 +341,9 @@ rule _gatk4_cnv_annotate_targets:
         fasta = reference_files("genomes/{genome_build}/genome_fasta/genome.fa"),
         dict = reference_files("genomes/{genome_build}/genome_fasta/genome.dict")
     output:
-        annotated = CFG["dirs"]["intervals"] + "{genome_build}/capture/{capture_space}/targets.annotated.tsv"
+        annotated = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/targets.annotated.tsv"
     log:
-        stderr = CFG["logs"]["intervals"] + "{genome_build}/capture/{capture_space}/annotate_targets.stderr.log"
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/annotate_targets.stderr.log"
     conda:
         CFG["conda_envs"]["gatk"]
     threads:
@@ -352,9 +367,9 @@ rule _gatk4_cnv_target_grid:
         interval_list = str(rules._gatk4_cnv_preprocess_targets.output.interval_list),
         script = CFG["inputs"]["grid_script"]
     output:
-        grid = CFG["dirs"]["intervals"] + "{genome_build}/capture/{capture_space}/targets.grid.tsv"
+        grid = CFG["dirs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/targets.grid.tsv"
     log:
-        stderr = CFG["logs"]["intervals"] + "{genome_build}/capture/{capture_space}/target_grid.stderr.log"
+        stderr = CFG["logs"]["intervals"] + "{seq_type}--{genome_build}/capture/{capture_space}/" + _GC_PAD + "/target_grid.stderr.log"
     params:
         contigs = lambda w: ",".join(_gatk4_cnv_contigs(w.genome_build)),
         grid_bin = _GC_CAPTURE["grid_bin"]
@@ -380,21 +395,23 @@ def _gatk4_cnv_space(wildcards):
 def _gatk4_cnv_intervals(wildcards):
     if _gatk4_cnv_mode(wildcards.seq_type) == "capture":
         return str(rules._gatk4_cnv_preprocess_targets.output.interval_list).format(
-            genome_build=wildcards.genome_build, capture_space=_gatk4_cnv_space(wildcards))
-    return str(rules._gatk4_cnv_preprocess_intervals.output.interval_list).format(genome_build=wildcards.genome_build)
+            seq_type=wildcards.seq_type, genome_build=wildcards.genome_build, capture_space=_gatk4_cnv_space(wildcards))
+    return str(rules._gatk4_cnv_preprocess_intervals.output.interval_list).format(
+        seq_type=wildcards.seq_type, genome_build=wildcards.genome_build)
 
 
 def _gatk4_cnv_annotated(wildcards):
     decl = _GC_DECLARED[wildcards.panel]
     if decl["mode"] == "capture":
         return str(rules._gatk4_cnv_annotate_targets.output.annotated).format(
-            genome_build=wildcards.genome_build, capture_space=decl["capture_space"])
-    return str(rules._gatk4_cnv_annotate_intervals.output.annotated).format(genome_build=wildcards.genome_build)
+            seq_type=decl["seq_type"], genome_build=wildcards.genome_build, capture_space=decl["capture_space"])
+    return str(rules._gatk4_cnv_annotate_intervals.output.annotated).format(
+        seq_type=decl["seq_type"], genome_build=wildcards.genome_build)
 
 
 def _gatk4_cnv_grid(wildcards):
     return str(rules._gatk4_cnv_target_grid.output.grid).format(
-        genome_build=wildcards.genome_build, capture_space=_gatk4_cnv_space(wildcards))
+        seq_type=wildcards.seq_type, genome_build=wildcards.genome_build, capture_space=_gatk4_cnv_space(wildcards))
 
 
 # Read counts per bin with the tool's default read filters (duplicates and MAPQ < 30 removed);
@@ -440,14 +457,15 @@ def _gatk4_cnv_get_panel_counts(wildcards):
 # Builds one panel of normals (SVD of the standardized panel counts)
 rule _gatk4_cnv_create_pon:
     wildcard_constraints:
+        tag = r"(pad|bin)[0-9]+",
         panel = r"[A-Za-z0-9_.]+"
     input:
         counts = _gatk4_cnv_get_panel_counts,
         annotated = _gatk4_cnv_annotated
     output:
-        pon = CFG["dirs"]["pon"] + "{genome_build}/{panel}.pon.hdf5"
+        pon = CFG["dirs"]["pon"] + "{seq_type}--{genome_build}/{tag}/{panel}.pon.hdf5"
     log:
-        stderr = CFG["logs"]["pon"] + "{genome_build}/{panel}.create_pon.stderr.log"
+        stderr = CFG["logs"]["pon"] + "{seq_type}--{genome_build}/{tag}/{panel}.create_pon.stderr.log"
     params:
         counts = lambda w, input: " ".join(f"-I {p}" for p in input.counts),
         percentile = CFG["options"]["pon_percentile"],
@@ -477,7 +495,8 @@ rule _gatk4_cnv_denoise:
         panel = r"[A-Za-z0-9_.]+"
     input:
         counts = str(rules._gatk4_cnv_collect_read_counts.output.counts),
-        pon = str(rules._gatk4_cnv_create_pon.output.pon)
+        pon = lambda w: str(rules._gatk4_cnv_create_pon.output.pon).format(
+            seq_type=w.seq_type, genome_build=w.genome_build, tag=_gatk4_cnv_tag(w.seq_type), panel=w.panel)
     output:
         std_cr = CFG["dirs"]["denoised"] + "{seq_type}--{genome_build}/{sample_id}--{panel}.standardizedCR.tsv",
         denoised_cr = CFG["dirs"]["denoised"] + "{seq_type}--{genome_build}/{sample_id}--{panel}.denoisedCR.tsv"
@@ -689,11 +708,12 @@ rule _gatk4_cnv_output_plot:
 
 rule _gatk4_cnv_output_pon:
     wildcard_constraints:
+        tag = r"(pad|bin)[0-9]+",
         panel = r"[A-Za-z0-9_.]+"
     input:
         pon = str(rules._gatk4_cnv_create_pon.output.pon)
     output:
-        pon = CFG["dirs"]["outputs"] + "pon/{genome_build}/{panel}.pon.hdf5"
+        pon = CFG["dirs"]["outputs"] + "pon/{seq_type}--{genome_build}/{tag}/{panel}.pon.hdf5"
     run:
         op.relative_symlink(input.pon, output.pon, in_module=True)
 
@@ -728,8 +748,10 @@ rule _gatk4_cnv_all:
         expand(
             str(rules._gatk4_cnv_output_pon.output.pon),
             zip,
-            genome_build = [b for b, p in _GC_RUN_PANELS],
-            panel = [p for b, p in _GC_RUN_PANELS]
+            seq_type = [s for s, b, p in _GC_RUN_PANELS],
+            genome_build = [b for s, b, p in _GC_RUN_PANELS],
+            tag = [_gatk4_cnv_tag(s) for s, b, p in _GC_RUN_PANELS],
+            panel = [p for s, b, p in _GC_RUN_PANELS]
         )
 
 
