@@ -16,7 +16,6 @@
 import oncopipe as op
 import pandas as pd
 import re
-import shlex
 import sys
 
 # Check that the oncopipe dependency is up-to-date. Add all the following lines to any module that uses new features in oncopipe
@@ -115,13 +114,16 @@ def _gatk4_cnv_sample_row(sample_id, context):
     return rows.iloc[0]
 
 
+# Panel names: letters, digits, "_" and "."
+_GC_PANEL_RE = r"[A-Za-z0-9_.]+"
+
 # Capture space of each capture-mode sample named in a panel or a denoise: (seq_type, genome_build, sample_id) -> name
 _GC_SPACE = {}
 
 # Declared panels: name -> {"genome_build", "mode", "capture_space", "members": [(seq_type, genome_build, sample_id)]}
 _GC_DECLARED = {}
 for _name, _members in (CFG["panels"] or {}).items():
-    if not re.fullmatch(r"[A-Za-z0-9_.]+", _name):
+    if not re.fullmatch(_GC_PANEL_RE, _name):
         sys.exit(f"gatk4_cnv: panel name {_name!r} may use letters, digits, '_' and '.' only.")
     _rows = [_gatk4_cnv_sample_row(m, f"panel {_name!r}") for m in dict.fromkeys(_members)]
     _builds = sorted({r["genome_build"] for r in _rows})
@@ -190,7 +192,6 @@ _GC_BIN = "bin" + str(_GC_BIN_LENGTH)
 
 def _gatk4_cnv_tag(seq_type):
     return _GC_PAD if _gatk4_cnv_mode(seq_type) == "capture" else _GC_BIN
-_GC_CAPTURE_RUNS = {k: [v for v, s in zip(_GC_RUNS[k], _GC_RUNS["seq_type"]) if _gatk4_cnv_mode(s) == "capture"] for k in _GC_RUNS}
 
 
 ##### RULES #####
@@ -469,7 +470,7 @@ def _gatk4_cnv_get_panel_counts(wildcards):
 rule _gatk4_cnv_create_pon:
     wildcard_constraints:
         tag = r"(pad|bin)[0-9]+",
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         counts = _gatk4_cnv_get_panel_counts,
         annotated = _gatk4_cnv_annotated
@@ -503,7 +504,7 @@ rule _gatk4_cnv_create_pon:
 # Denoises one sample against its panel
 rule _gatk4_cnv_denoise:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         counts = str(rules._gatk4_cnv_collect_read_counts.output.counts),
         pon = lambda w: str(rules._gatk4_cnv_create_pon.output.pon).format(
@@ -539,7 +540,7 @@ rule _gatk4_cnv_denoise:
 # MedianRatio (median copy ratio of the bin's segment), CopyNumber (round half up of 2 x MedianRatio)
 rule _gatk4_cnv_cbs:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         denoised_cr = str(rules._gatk4_cnv_denoise.output.denoised_cr),
         script = CFG["inputs"]["cbs_script"]
@@ -573,7 +574,7 @@ rule _gatk4_cnv_cbs:
 # distance x (1 + |ploidy - 2|)^penploidy / cellularity^penalty (ties to the higher cellularity)
 rule _gatk4_cnv_fit:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         ratio = str(rules._gatk4_cnv_cbs.output.ratio),
         script = lambda w: _GC_FIT_SCRIPTS[_gatk4_cnv_mode(w.seq_type)]
@@ -612,7 +613,7 @@ rule _gatk4_cnv_fit:
 # value, floored as for CBS) and the profile plot
 rule _gatk4_cnv_correct:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         ratio = str(rules._gatk4_cnv_cbs.output.ratio),
         purity = str(rules._gatk4_cnv_fit.output.purity),
@@ -643,12 +644,13 @@ rule _gatk4_cnv_correct:
         """)
 
 
-# Capture mode, not in the default targets (request outputs/projected explicitly): the corrected profile on the target grid. Per bin: n_called (targets with a denoised ratio, by midpoint),
-# Ratio (their median), MedianRatio (the segment holding most of them; ties to the first), CopyNumber; NA below
-# min_targets_per_bin
+# Capture mode: the corrected profile on the target grid. Per bin: n_called (targets with a denoised ratio, by
+# midpoint), Ratio (their median), MedianRatio (the segment holding most of them; ties to the first), CopyNumber; NA
+# below min_targets_per_bin.
+# Not in the default targets; request 99-outputs/projected explicitly.
 rule _gatk4_cnv_project:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         ratio = str(rules._gatk4_cnv_correct.output.ratio),
         grid = _gatk4_cnv_grid,
@@ -676,7 +678,7 @@ rule _gatk4_cnv_project:
 # Symlinks the final output files into the module results directory (under '99-outputs/')
 rule _gatk4_cnv_output_seg:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         seg = str(rules._gatk4_cnv_correct.output.seg)
     output:
@@ -687,7 +689,7 @@ rule _gatk4_cnv_output_seg:
 
 rule _gatk4_cnv_output_ratio:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         ratio = str(rules._gatk4_cnv_correct.output.ratio)
     output:
@@ -698,7 +700,7 @@ rule _gatk4_cnv_output_ratio:
 
 rule _gatk4_cnv_output_purity:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         purity = str(rules._gatk4_cnv_fit.output.purity)
     output:
@@ -709,7 +711,7 @@ rule _gatk4_cnv_output_purity:
 
 rule _gatk4_cnv_output_plot:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         plot = str(rules._gatk4_cnv_correct.output.plot)
     output:
@@ -721,7 +723,7 @@ rule _gatk4_cnv_output_plot:
 rule _gatk4_cnv_output_pon:
     wildcard_constraints:
         tag = r"(pad|bin)[0-9]+",
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         pon = str(rules._gatk4_cnv_create_pon.output.pon)
     output:
@@ -732,7 +734,7 @@ rule _gatk4_cnv_output_pon:
 
 rule _gatk4_cnv_output_projected:
     wildcard_constraints:
-        panel = r"[A-Za-z0-9_.]+"
+        panel = _GC_PANEL_RE
     input:
         grid = str(rules._gatk4_cnv_project.output.grid)
     output:
