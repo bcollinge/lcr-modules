@@ -1,0 +1,60 @@
+lcr-modules:
+
+    depth:
+
+        inputs:
+            # Available wildcards: {seq_type} {genome_build} {sample_id}
+            sample_bam: "__UPDATE__"
+            sample_bai: "__UPDATE__"
+
+        # Name of the region set: a path level under {seq_type}--{genome_build}. The module fingerprints the
+        # settings that change output bytes and refuses a name already on disk with another fingerprint.
+        region_set: "__UPDATE__"
+
+        # FASTA with .fai per alignment genome_build ({genome_build} is filled in); CRAM inputs are decoded against it.
+        reference:
+            fasta: "__UPDATE__"
+
+        # Region build -> bed (0-based, half-open; merged, so no position is reported twice). A sample's region
+        # build is its samples column `region_build` (default its genome_build).
+        regions_bed: {}
+
+        # samtools depth skips UNMAP, SECONDARY, QCFAIL and DUP reads by default. include_flags puts listed flags
+        # back (-g); exclude_flags skips further flags (-G). Every position in the bed is reported, including
+        # depth 0, and a sample whose row count differs from the bed's length fails.
+        options:
+            # Each read counted, overlapping mates twice (as Strelka and LoFreq count)
+            read_depth:
+                min_mapq: 20
+                min_baseq: 0
+                include_flags: ""
+                exclude_flags: ""
+            # Each fragment counted once where its mates overlap (as SAGE counts, QC-fail reads included)
+            fragment_depth:
+                min_mapq: 1
+                min_baseq: 0
+                include_flags: "QCFAIL"
+                exclude_flags: ""
+
+        conda_envs:
+            samtools: "{MODSDIR}/envs/samtools-1.22.yaml"
+
+        threads:
+            depth: 1
+
+        # mem_mb and runtime (minutes) are multiplied by the attempt number on retries
+        resources:
+            depth:
+                mem_mb: 2000
+                runtime: 240
+                cram_readers: 1
+
+        pairing_config:
+            genome:
+                run_paired_tumours: False
+                run_unpaired_tumours_with: "no_normal"
+                run_paired_tumours_as_unpaired: True
+            capture:
+                run_paired_tumours: False
+                run_unpaired_tumours_with: "no_normal"
+                run_paired_tumours_as_unpaired: True
