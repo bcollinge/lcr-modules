@@ -19,22 +19,36 @@ lcr-modules:
         # build is its samples column `region_build` (default its genome_build).
         regions_bed: {}
 
-        # samtools depth skips UNMAP, SECONDARY, QCFAIL and DUP reads by default. include_flags puts listed flags
-        # back (-g); exclude_flags skips further flags (-G). Every position in the bed is reported, including
-        # depth 0, and a sample whose row count differs from the bed's length fails.
         options:
-            # Each read counted, overlapping mates twice (as Strelka and LoFreq count)
-            read_depth:
-                min_mapq: 20
-                min_baseq: 0
-                include_flags: ""
-                exclude_flags: ""
-            # Each fragment counted once where its mates overlap (as SAGE counts, QC-fail reads included)
-            fragment_depth:
-                min_mapq: 1
-                min_baseq: 0
-                include_flags: "QCFAIL"
-                exclude_flags: ""
+            # 'regions': extract the reads overlapping the bed through the alignment index once, then count on
+            # those; 'stream': every pass reads the whole alignment. Both count the same reads.
+            read_mode: "regions"
+            # One output column per entry, in this order. samtools depth skips UNMAP, SECONDARY, QCFAIL and DUP
+            # reads by default: include_flags puts listed flags back (-g), exclude_flags skips further flags (-G).
+            # overlap_once counts a read pair's overlap once (-s). Every bed position is reported, including
+            # depth 0, and a sample whose row count differs from the bed's length fails.
+            columns:
+                # each read counted, overlapping mates twice, at Strelka's MAPQ floor
+                read_depth:
+                    min_mapq: 20
+                    min_baseq: 0
+                    include_flags: ""
+                    exclude_flags: ""
+                    overlap_once: False
+                # as read_depth with no MAPQ floor, as LoFreq counts
+                read_depth_mapq0:
+                    min_mapq: 0
+                    min_baseq: 0
+                    include_flags: ""
+                    exclude_flags: ""
+                    overlap_once: False
+                # each fragment counted once where its mates overlap, QC-fail reads included, as SAGE counts
+                fragment_depth:
+                    min_mapq: 1
+                    min_baseq: 0
+                    include_flags: "QCFAIL"
+                    exclude_flags: ""
+                    overlap_once: True
 
         conda_envs:
             samtools: "{MODSDIR}/envs/samtools-1.22.yaml"
@@ -42,10 +56,12 @@ lcr-modules:
         threads:
             depth: 1
 
-        # mem_mb and runtime (minutes) are multiplied by the attempt number on retries
+        # mem_mb and runtime (minutes) are multiplied by the attempt number on retries. mem_mb also caps the job's
+        # virtual memory (ulimit -v). An overlap_once column in 'stream' mode holds unpaired reads across the whole
+        # alignment and needs tens of GB on a 30x genome; in 'regions' mode it stays under 200 MB.
         resources:
             depth:
-                mem_mb: 2000
+                mem_mb: 4000
                 runtime: 240
                 cram_readers: 1
 

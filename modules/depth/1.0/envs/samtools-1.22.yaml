@@ -4,5 +4,5 @@ channels:
   - bioconda
   - nodefaults
 dependencies:
-  - samtools=1.22
-  - htslib=1.22
+  - samtools==1.22=h96c455f_0
+  - htslib==1.22=h566b1c6_0

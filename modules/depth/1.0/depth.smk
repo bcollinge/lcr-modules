@@ -38,15 +38,18 @@ _R = CFG["resources"]["depth"]
 
 # samtools depth always skips UNMAP, SECONDARY, QCFAIL and DUP reads; -g puts listed flags back, and -G
 # does not lift those defaults.
-def _depth_args(o, overlap_once):
-    a = ["-a", f"-Q {o['min_mapq']}", f"-q {o['min_baseq']}"]
-    a += [f"-g {o['include_flags']}"] if o.get("include_flags") else []
-    a += [f"-G {o['exclude_flags']}"] if o.get("exclude_flags") else []
-    a += ["-s"] if overlap_once else []
+def _depth_args(c):
+    a = ["-a", f"-Q {c['min_mapq']}", f"-q {c['min_baseq']}"]
+    a += [f"-g {c['include_flags']}"] if c.get("include_flags") else []
+    a += [f"-G {c['exclude_flags']}"] if c.get("exclude_flags") else []
+    a += ["-s"] if c.get("overlap_once") else []
     return " ".join(a)
 
-READ_ARGS = _depth_args(_O["read_depth"], overlap_once = False)
-FRAG_ARGS = _depth_args(_O["fragment_depth"], overlap_once = True)
+COLUMNS = list(_O["columns"])
+assert COLUMNS, "depth: options.columns is empty"
+assert all(n.replace("_", "").isalnum() for n in COLUMNS), "depth: column names are letters, digits and '_'"
+ARGS = {n: _depth_args(c) for n, c in _O["columns"].items()}
+assert _O["read_mode"] in ("regions", "stream"), "depth: options.read_mode is 'regions' or 'stream'"
 
 REGION_SET = CFG["region_set"]
 assert REGION_SET and REGION_SET != "__UPDATE__", "depth: set region_set"
@@ -72,11 +75,11 @@ _BEDS = dict(CFG["regions_bed"])
 EXPECTED = {b: _bed_bp(p) for b, p in _BEDS.items()}
 REGION_DEF = {b: {"bed": p, "md5": _md5_file(p), "bp": EXPECTED[b]} for b, p in _BEDS.items()}
 
-# Everything that changes output bytes. A region_set name on disk keeps one fingerprint.
+# Everything that changes output bytes. read_mode does not: both modes count the same reads.
+# A region_set name on disk keeps one fingerprint.
 SETTINGS = {
     "module": "depth-1.0",
-    "read_depth": READ_ARGS,
-    "fragment_depth": FRAG_ARGS,
+    "columns": [[n, ARGS[n]] for n in COLUMNS],
     "regions": REGION_DEF,
     "samtools_env_md5": _md5_file(CFG["conda_envs"]["samtools"]),
 }
@@ -89,6 +92,15 @@ for _st, _gb in CFG["samples"][["seq_type", "genome_build"]].drop_duplicates().i
         assert _fp and _fp[0] == FINGERPRINT, (
             f"depth: {_p} has fingerprint {_fp[0] if _fp else 'none'}, this run's settings give {FINGERPRINT}. "
             "A region_set name keeps one set of settings: choose a new name or remove the old outputs.")
+
+# One samtools depth pass per column, each to its own file; the files are then pasted into one table.
+_PASSES = "\n".join(
+    f'samtools depth {ARGS[n]} -b {{input.bed}} --reference {{params.fasta}} "$src" > {{params.tmp}}.{n} 2>> {{log}}'
+    for n in COLUMNS)
+_TMPS = " ".join(f"{{params.tmp}}.{n}" for n in COLUMNS)
+_CUTS = " ".join(f"<(cut -f3 {{params.tmp}}.{n})" for n in COLUMNS[1:])
+_HEADER_COLS = "\n".join(
+    f'            echo "{n}	samtools depth {ARGS[n]} -b <bed> --reference <reference>"' for n in COLUMNS).lstrip()
 
 
 ##### RULES #####
@@ -112,8 +124,10 @@ rule _depth_input_bam:
         op.absolute_symlink(params.bai, output.crai)
 
 
-# Per-base read depth (mates counted separately) and fragment depth (a pair's overlap counted once) over
-# the region bed: bgzipped, tabix-indexed chrom, pos, read_depth, fragment_depth, plus a provenance file.
+# Per-base depth over the region bed, one column per configured definition: bgzipped, tabix-indexed
+# chrom, pos, <columns>, plus a provenance file. With read_mode 'regions' the reads overlapping the bed are
+# first extracted through the index (each read once), so the passes read only those; 'stream' reads the
+# whole alignment in every pass. Memory is capped at the job's mem_mb (ulimit -v).
 rule _depth_depth:
     input:
         bam = str(rules._depth_input_bam.output.bam),
@@ -130,13 +144,13 @@ rule _depth_depth:
         CFG["dirs"]["depth"] + "benchmarks/{seq_type}--{genome_build}/" + REGION_SET + "/{sample_id}.tsv"
     params:
         fasta = CFG["reference"]["fasta"],
-        read_args = READ_ARGS,
-        frag_args = FRAG_ARGS,
         expected = lambda w: EXPECTED[_rb(w.genome_build)],
         regions = lambda w: json.dumps(REGION_DEF[_rb(w.genome_build)]),
         source = CFG["inputs"]["sample_bam"],
         region_set = REGION_SET,
         fingerprint = FINGERPRINT,
+        read_mode = _O["read_mode"],
+        columns = " ".join(COLUMNS),
         tmp = CFG["dirs"]["depth"] + "{seq_type}--{genome_build}/" + REGION_SET + "/{sample_id}.tmp"
     conda:
         CFG["conda_envs"]["samtools"]
@@ -149,18 +163,31 @@ rule _depth_depth:
     shell:
         r"""
         set -euo pipefail
+        ulimit -v $(( {resources.mem_mb} * 1024 ))
         test -s {params.fasta}.fai
-        samtools depth {params.read_args} -b {input.bed} --reference {params.fasta} {input.bam} > {params.tmp}.read 2> {log}
-        samtools depth {params.frag_args} -b {input.bed} --reference {params.fasta} {input.bam} > {params.tmp}.frag 2>> {log}
-        n=$(wc -l < {params.tmp}.read); m=$(wc -l < {params.tmp}.frag)
-        if [ "$n" -ne {params.expected} ] || [ "$m" -ne {params.expected} ]; then
-            echo "{wildcards.sample_id}: $n read / $m fragment rows, expected {params.expected}" >> {log}
-            rm -f {params.tmp}.read {params.tmp}.frag; exit 1
+        : > {log}
+        rm -f {params.tmp}.*
+        src={input.bam}
+        if [ "{params.read_mode}" = regions ]; then
+            samtools view -M -L {input.bed} -b -1 -o {params.tmp}.bam --reference {params.fasta} {input.bam} 2>> {log}
+            src={params.tmp}.bam
         fi
-        paste {params.tmp}.read {params.tmp}.frag | awk -F'\t' -v OFS='\t' '
-            $1 != $4 || $2 != $5 {{ print "position mismatch at row " NR > "/dev/stderr"; exit 1 }}
-            {{ print $1, $2, $3, $6 }}' 2>> {log} | bgzip > {output.depth}.partial
-        rm -f {params.tmp}.read {params.tmp}.frag
+        """ + _PASSES + r"""
+        for f in """ + _TMPS + r"""; do
+            n=$(wc -l < $f)
+            if [ "$n" -ne {params.expected} ]; then
+                echo "{wildcards.sample_id}: $f has $n rows, expected {params.expected}" >> {log}
+                rm -f {params.tmp}.*; exit 1
+            fi
+        done
+        """ + (f"paste {{params.tmp}}.{COLUMNS[0]} " + _CUTS if len(COLUMNS) > 1 else f"cat {{params.tmp}}.{COLUMNS[0]}") + r""" \
+            | bgzip > {output.depth}.partial
+        """ + "".join(
+            f'cmp -s <(cut -f1,2 {{params.tmp}}.{COLUMNS[0]}) <(cut -f1,2 {{params.tmp}}.{n}) '
+            f'|| {{{{ echo "positions differ between {COLUMNS[0]} and {n}" >> {{log}}; rm -f {{params.tmp}}.* {{output.depth}}.partial; exit 1; }}}}\n        '
+            for n in COLUMNS[1:]) + r"""
+        n=$(wc -l < {params.tmp}.""" + COLUMNS[0] + r""")
+        rm -f {params.tmp}.*
         mv {output.depth}.partial {output.depth}
         tabix -s 1 -b 2 -e 2 {output.depth} 2>> {log}
         {{
@@ -175,10 +202,10 @@ rule _depth_depth:
             echo "reference	{params.fasta}"
             echo "samtools	$(samtools --version | head -1)"
             echo "htslib	$(samtools --version | sed -n 2p)"
-            echo "columns	chrom pos read_depth fragment_depth"
-            echo "read_depth	samtools depth {params.read_args} -b <bed> --reference <reference>"
-            echo "fragment_depth	samtools depth {params.frag_args} -b <bed> --reference <reference>"
-            echo "regions	{params.regions}"
+            echo "read_mode	{params.read_mode}"
+            echo "columns	chrom pos {params.columns}"
+            """ + _HEADER_COLS + r"""
+            printf 'regions\t%s\n' '{params.regions}'
             echo "rows	$n"
         }} > {output.header}
         """
@@ -191,8 +218,9 @@ rule _depth_params:
     run:
         with open(output[0], "w") as f:
             f.write(f"region_set: {REGION_SET}\nfingerprint: {FINGERPRINT}\n")
-            f.write("read_depth: " + json.dumps(f"samtools depth {READ_ARGS} -b <bed> --reference <reference>") + "\n")
-            f.write("fragment_depth: " + json.dumps(f"samtools depth {FRAG_ARGS} -b <bed> --reference <reference>") + "\n")
+            f.write("columns: " + json.dumps(["chrom", "pos"] + COLUMNS) + "\n")
+            for n in COLUMNS:
+                f.write(f"{n}: " + json.dumps(f"samtools depth {ARGS[n]} -b <bed> --reference <reference>") + "\n")
             f.write("settings: " + json.dumps(SETTINGS, sort_keys = True) + "\n")
 
 
