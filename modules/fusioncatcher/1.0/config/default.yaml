@@ -1,0 +1,40 @@
+lcr-modules:
+    
+    fusioncatcher:
+
+        inputs:
+            # Available wildcards: {seq_type} {genome_build} {sample_id}
+            sample_fastq_1: "__UPDATE__"
+            sample_fastq_2: "__UPDATE__"
+
+        scratch_subdirectories: []
+
+        options:
+            reference_path: "__UPDATE__" #the path to fusioncatcher's reference files
+            # Base dir for fusioncatcher's transient intermediates (copied-back outputs are
+            # small). "${TMPDIR:-/tmp}" = node-local; override with a scratch path to spill over.
+            work_base: "${TMPDIR:-/tmp}"
+            # Passed through verbatim to the fusioncatcher command line. Needed for libraries
+            # that exceed STAR's default junction limit at the gene-gene_split_star step,
+            # which aborts the run after hours of work:
+            #   extra_flags: "--limitSjdbInsertNsj=3000000"
+            extra_flags: ""
+
+        conda_envs:
+            fusioncatcher: "{MODSDIR}/envs/fusioncatcher_nobuilds.yaml"
+            
+        threads:
+            fusioncatcher_run: 16
+
+        resources:
+            fusioncatcher_run:
+                mem_mb: 10000
+                fastq: 1
+                scratch_gb: 55 #peak on-disk temp data footprint anticipated per job
+                tmp_mb: 0 #srun --tmp: set to 170000 for node-local work_base so jobs land on nodes with local disk
+            
+        pairing_config:
+            mrna:
+                run_paired_tumours: False
+                run_unpaired_tumours_with: "no_normal"
+                run_paired_tumours_as_unpaired: True

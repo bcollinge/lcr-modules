@@ -27,12 +27,23 @@ lcr-modules:
                 # For example, to remove all variants with -log10(POPAF) > 4.0: 
                 #"-f '.,PASS' -i 'INFO/POPAF > 4'"
 
+        switches:
+            # gnomAD germline resource per genome_build (one record per position, ALTs joined)
+            gnomad:
+                _default: "genomes/{genome_build}/variation/gnomad.genomes_exomes.r2.1.1.anw.af.joined.{genome_build}.vcf.gz"
+                hg38: "genomes/{genome_build}/variation/gnomad.joint.v4.1.af.joined.{genome_build}.vcf.gz"
+                hg38-nci: "genomes/{genome_build}/variation/gnomad.joint.v4.1.af.joined.{genome_build}.vcf.gz"
 
         conda_envs:
             samtools: "{MODSDIR}/envs/samtools-1.9.yaml"
             gatk: "{MODSDIR}/envs/gatk-4.1.8.1.yaml"
             bcftools: "{MODSDIR}/envs/bcftools-1.10.2.yaml"
-            
+
+        container_envs:
+            samtools: "docker://quay.io/biocontainers/samtools:1.9--h10a08f8_12"
+            gatk: "docker://quay.io/biocontainers/gatk4:4.1.8.1--py38_0"
+            bcftools: "docker://quay.io/biocontainers/bcftools:1.10.2--h4f4756c_3"
+
         threads:
             mutect2_run: 4
             mutect2_f1r2: 1

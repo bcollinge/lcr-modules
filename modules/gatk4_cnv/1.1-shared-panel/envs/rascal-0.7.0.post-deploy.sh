@@ -1,0 +1,1 @@
+../../../../envs/rascal/rascal-0.7.0.post-deploy.sh

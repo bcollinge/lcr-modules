@@ -115,6 +115,8 @@ for build_name, build_info in config["capture_space"].items():
 
 CONDA_ENVS = { pkg: pkg_info["conda_env"] for pkg, pkg_info in config["tools"].items() }
 
+CONTAINER_ENVS = { pkg: pkg_info.get("container_env") for pkg, pkg_info in config["tools"].items() }
+
 TOOL_VERSIONS = { pkg: pkg_info["version"] for pkg, pkg_info in config["tools"].items() }
 
 
@@ -136,7 +138,7 @@ wildcard_constraints:
 
 # Define method for download ChromosomeMappings repository
 def download_chrom_mappings(chrom_mappings_dir):
-    chrom_mappings_url = "https://github.com/BrunoGrandePhD/ChromosomeMappings/archive/master.tar.gz"
+    chrom_mappings_url = "https://github.com/LCR-BCCRC/ChromosomeMappings/archive/master.tar.gz"
     tar_file_path = "ChromosomeMappings.tar.gz"
     os.makedirs("./", exist_ok=True)
     urllib.request.urlretrieve(chrom_mappings_url, tar_file_path)
@@ -275,9 +277,10 @@ rule download_repeatmasker:
         provider = "ucsc",
         version = lambda w: {"grch37": "hg19", "grch38": "hg38"}[w.version],
     conda: CONDA_ENVS["bedops"]
+    container: CONTAINER_ENVS["bedops"]
     shell:
         op.as_one_line("""
-        wget -qO- http://www.repeatmasker.org/genomes/{params.version}/RepeatMasker-rm405-db20140131/{params.version}.fa.out.gz |
+        wget -qO- https://hgdownload.soe.ucsc.edu/goldenPath/{params.version}/bigZips/{params.version}.fa.out.gz |
         gzip -dc | rmsk2bed > {output.bed}
         """)
 
@@ -313,6 +316,7 @@ rule download_af_only_gnomad_vcf:
             "grch38": "gs://gatk-best-practices/somatic-hg38/af-only-gnomad.hg38.vcf.gz"
         }[w.version]
     conda: CONDA_ENVS["gsutil"]
+    container: CONTAINER_ENVS["gsutil"]
     shell:
         op.as_one_line("""
         if [[ {params.file} == *".gz" ]]; then
@@ -348,6 +352,7 @@ rule download_mutect2_pon:
             "grch38": "gs://gatk-best-practices/somatic-hg38/1000g_pon.hg38.vcf.gz"
         }[w.version]
     conda: CONDA_ENVS["gsutil"]
+    container: CONTAINER_ENVS["gsutil"]
     shell:
         op.as_one_line("""
         if [[ {params.file} == *".gz" ]]; then
@@ -371,6 +376,7 @@ rule download_mutect2_small_exac:
             "grch38": "gs://gatk-best-practices/somatic-hg38/small_exac_common_3.hg38.vcf.gz"
         }[w.version]
     conda: CONDA_ENVS["gsutil"]
+    container: CONTAINER_ENVS["gsutil"]
     shell:
         op.as_one_line("""
         if [[ {params.file} == *".gz" ]]; then
@@ -595,7 +601,7 @@ rule add_remove_chr_prefix_bed:
 rule hardlink_download:
     input: hardlink_same_provider
     output: "genomes/{genome_build}/downloads/{suffix}"
-    shell: "ln -f {input} {output}"
+    shell: "ln -srf {input} {output}"
 
 
 rule update_contig_names:
@@ -616,10 +622,11 @@ rule update_contig_names:
         ext = "|".join(config["cvbio_config"].keys()),
         to_provider = "|".join(TO_PROVIDERS)
     conda: CONDA_ENVS["cvbio"]
+    container: CONTAINER_ENVS["cvbio"]
     shell:
         op.as_one_line("""
         if [[ '{wildcards.to_provider}' == '{params[from_provider]}' ]]; then
-            ln -f {input.before} {output.after};
+            ln -srf {input.before} {output.after};
         else
             cvbio UpdateContigNames --in {input.before} --out {output.after}
             --mapping {params.mapping} --comment-chars '{params.comment}'
