@@ -7,26 +7,21 @@
 # Original Author:  Anita dos Santos
 # Module Author:    Manuela Cruz
 # Contributors:     Laura Hilton
+# 1.3:              adapted from 1.2 for MiXCR 4.x (analyze presets, JDK17, license, native SHM).
 
 
 ##### SETUP #####
 
 
-# Import package with useful functions for developing analysis modules
-import datetime
+import oncopipe as op
 import os
 
-import oncopipe as op
-
-# Check that the oncopipe dependency is up-to-date. Add all the following lines to any module that uses new features in oncopipe
 min_oncopipe_version="1.0.11"
 from importlib.metadata import version as pkg_version
 try:
     from packaging import version
 except ModuleNotFoundError:
     sys.exit("The packaging module dependency is missing. Please install it ('pip install packaging') and ensure you are using the most up-to-date oncopipe version")
-
-# To avoid this we need to add the "packaging" module as a dependency for LCR-modules or oncopipe
 
 current_version = pkg_version("oncopipe")
 if version.parse(current_version) < version.parse(min_oncopipe_version):
@@ -36,14 +31,23 @@ if version.parse(current_version) < version.parse(min_oncopipe_version):
                 )
     sys.exit("Instructions for updating to the current version of oncopipe are available at https://lcr-modules.readthedocs.io/en/latest/ (use option 2)")
 
-# End of dependency checking section
-
-# Setup module and store module-specific configuration in `CFG`
-# `CFG` is a shortcut to `config["lcr-modules"]["mixcr"]`
 CFG = op.setup_module(
     name = "mixcr",
     version = "1.3",
     subdirectories = ["inputs", "mixcr", "outputs"],
+)
+
+# MiXCR 4.x requires a MiLaboratories license (activated per job via MI_LICENSE_FILE). Require the
+# path up front so a missing license fails here with a clear message, not deep inside a job.
+_license = CFG["inputs"].get("mixcr_license", "")
+assert _license and _license != "__UPDATE__", (
+    "MiXCR 4.x needs a license: set inputs.mixcr_license to the path of your MiLaboratories "
+    "license file in the project config (gitignored / never committed). "
+    "Obtain one at https://licensing.milaboratories.com/."
+)
+assert os.path.exists(_license), (
+    f"inputs.mixcr_license = '{_license}' but that file does not exist; place your MiLaboratories "
+    "license there before running."
 )
 
 RECEPTORS = CFG["receptors"]
@@ -69,38 +73,11 @@ assert all(receptor in RANGE for receptor in RECEPTORS), (
     "Choose from: 'ALL', 'BCR', 'TCR' or list of IGH, IGK, IGL, TRA, TRB, TRD, TRG. "
 )
 
-# MiXCR licenses expire after 3 months; abort early if the license file is stale.
-_license_file = CFG["inputs"]["license_file"]
-_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(_license_file))
-_now = datetime.datetime.now()
-_exp_month = _now.month - 3
-_exp_year = _now.year
-if _exp_month <= 0:
-    _exp_month += 12
-    _exp_year -= 1
-try:
-    _three_months_ago = _now.replace(year=_exp_year, month=_exp_month)
-except ValueError:
-    import calendar as _calendar
-    _three_months_ago = _now.replace(
-        year=_exp_year,
-        month=_exp_month,
-        day=_calendar.monthrange(_exp_year, _exp_month)[1],
-    )
-if _mtime < _three_months_ago:
-    sys.exit(
-        f"ERROR: MiXCR license file '{_license_file}' was last modified on "
-        f"{_mtime.strftime('%Y-%m-%d')}, which is more than 3 months ago. "
-        "MiXCR licenses expire after 3 months — please renew your license."
-    )
-
 # Define rules to be run locally when using a compute cluster
 localrules:
+    _install_mixcr,
     _mixcr_input_fastq,
     _mixcr_output_txt,
-    _mixcr_to_fasta,
-    _mixcr_output_fasta,
-    _mixcr_dominant,
     _mixcr_all,
 
 
@@ -119,143 +96,119 @@ rule _mixcr_input_fastq:
         op.absolute_symlink(input.fastq_1, output.fastq_1)
         op.absolute_symlink(input.fastq_2, output.fastq_2)
 
-# Run MiXCR
-rule _mixcr_run:
+# Installs MiXCR from github if not already present
+rule _install_mixcr:
+    params:
+        mixcr = CFG["inputs"]["mixcr_exec"],
+        version = CFG["options"]["mixcr_version"]
+    output:
+        complete = CFG["inputs"]["mixcr_exec"] + "/mixcr_dependencies_installed.success"
+    shell:
+        '''
+        download_url="https://github.com/milaboratory/mixcr/releases/download/v{params.version}/mixcr-{params.version}.zip";
+        mkdir -p {params.mixcr};
+
+        if [ ! -f {params.mixcr}/mixcr ]; then
+            wget -cO - $download_url > {params.mixcr}/mixcr.zip && unzip {params.mixcr}/mixcr.zip -d {params.mixcr}/ && rm {params.mixcr}/mixcr.zip;
+            mv {params.mixcr}/mixcr*/* {params.mixcr}/ && rm -r {params.mixcr}/mixcr*/;
+        fi
+
+        touch  {output.complete};
+        '''
+
+
+rule _mixcr_analyze:
     input:
         fastq_1 = str(rules._mixcr_input_fastq.output.fastq_1),
         fastq_2 = str(rules._mixcr_input_fastq.output.fastq_2),
-        fastq_1_real = CFG["inputs"]["sample_fastq_1"], # Prevent premature deletion of fastqs marked as temp
+        fastq_1_real = CFG["inputs"]["sample_fastq_1"],
         fastq_2_real = CFG["inputs"]["sample_fastq_2"],
+        installed = str(rules._install_mixcr.output.complete)
     output:
-        results = expand(CFG["dirs"]["mixcr"] + "{{seq_type}}/{{sample_id}}/mixcr.{{sample_id}}.clones_{chain}.tsv", chain = RECEPTORS)
+        clns = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.contigs.clns"
     log:
-        stdout = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_run.stdout.log",
-        stderr = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_run.stderr.log"
+        stdout = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_analyze.stdout.log",
+        stderr = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_analyze.stderr.log"
     resources:
         **CFG["resources"]["mixcr_run"]
     params:
-        preset       = op.switch_on_wildcard("seq_type", CFG["options"]["preset"]),
-        opts         = op.switch_on_wildcard("seq_type", CFG["options"]["mixcr_run"]),
-        prefix       = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}",
-        license_file = CFG["inputs"]["license_file"],
-        jvmheap      = lambda wildcards, resources: int(resources.mem_mb * 0.8),
-        chains       = " ".join(RECEPTORS)
+        preset = op.switch_on_wildcard("seq_type", CFG["options"]["analyze"]),
+        prefix = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}",
+        mixcr = CFG["inputs"]["mixcr_exec"] + "/mixcr",
+        license = CFG["inputs"]["mixcr_license"],
+        jvmheap = lambda wildcards, resources: int(resources.mem_mb * 0.8)
     conda: CFG["conda_envs"]["java"]
-    container:
-        CFG["container_envs"]["java"]
+    container: CFG["container_envs"]["java"]
     threads:
         CFG["threads"]["mixcr_run"]
     shell:
         op.as_one_line("""
-        MI_LICENSE_FILE={params.license_file}
-        mixcr -Xmx{params.jvmheap}m analyze {params.preset}
-        --species hsa
-        --assemble-longest-contigs
-        -t {threads} {params.opts}
-        {input.fastq_1} {input.fastq_2}
-        {params.prefix} > {log.stdout} 2> {log.stderr}
-        &&
+        export JAVA_OPTS="-Xmx{params.jvmheap}m";
+        export MI_LICENSE_FILE="{params.license}";
+        {params.mixcr} analyze {params.preset} -t {threads} -f
+        {input.fastq_1} {input.fastq_2} {params.prefix} > {log.stdout} 2> {log.stderr};
+        """)
+
+
+rule _mixcr_export:
+    input:
+        clns = str(rules._mixcr_analyze.output.clns)
+    output:
+        txt = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clonotypes.ALL.txt",
+        report = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.report",
+        results = expand(CFG["dirs"]["mixcr"] + "{{seq_type}}/{{sample_id}}/mixcr.{{sample_id}}.clonotypes.{chain}.txt", chain = RECEPTORS)
+    log:
+        stdout = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_export.stdout.log",
+        stderr = CFG["logs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr_export.stderr.log"
+    resources:
+        mem_mb = 8000
+    params:
+        export = CFG["options"]["export_clones"],
+        prefix = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}",
+        mixcr = CFG["inputs"]["mixcr_exec"] + "/mixcr",
+        license = CFG["inputs"]["mixcr_license"],
+        chains = " ".join(RECEPTORS)
+    conda: CFG["conda_envs"]["java"]
+    container: CFG["container_envs"]["java"]
+    shell:
+        op.as_one_line("""
+        export JAVA_OPTS="-Xmx6500m";
+        export MI_LICENSE_FILE="{params.license}";
+        {params.mixcr} exportClones {params.export} --dont-split-files -f {input.clns} {output.txt}.tsv > {log.stdout} 2> {log.stderr};
+        [ -s {output.txt}.tsv ] || : > {output.txt}.tsv;
+        mv {output.txt}.tsv {output.txt};
         for chain in {params.chains}; do
-            touch {params.prefix}.clones_$chain.tsv ;
-        done
+        {params.mixcr} exportClones --chains $chain {params.export} --dont-split-files -f {input.clns}
+        {params.prefix}.clonotypes.$chain.txt.tsv >> {log.stdout} 2>> {log.stderr};
+        [ -s {params.prefix}.clonotypes.$chain.txt.tsv ] || head -1 {output.txt} > {params.prefix}.clonotypes.$chain.txt.tsv;
+        mv {params.prefix}.clonotypes.$chain.txt.tsv {params.prefix}.clonotypes.$chain.txt;
+        done;
+        {params.mixcr} exportReports {input.clns} {output.report}.txt >> {log.stdout} 2>> {log.stderr};
+        [ -s {output.report}.txt ] || : > {output.report}.txt;
+        mv {output.report}.txt {output.report};
         """)
 
-# Convert MiXCR clonotype table to FASTA format for downstream use (e.g. igblast module)
-rule _mixcr_to_fasta:
-    input:
-        mixcr_results = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.tsv",
-    output:
-        fasta = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.VDJseq.fasta",
-        seq_info = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.regions.txt"
-    params:
-        script = CFG["scripts"]["mixcr2fasta"],
-    wildcard_constraints:
-        chain = '[A-Z]+'
-    shell:
-        op.as_one_line("""
-        if [ -s {input.mixcr_results} ]; then
-            {params.script} -i {input.mixcr_results} -o {output.fasta} -s {output.seq_info} ;
-        else
-            touch {output.fasta} {output.seq_info} ;
-        fi
-        """)
-
-# Subsets the MiXCR clonotype TSV to the top N clones by readFraction and
-# writes matching dominant TSV, FASTA, and seq_info files. MiXCR already
-# outputs clones in descending readFraction order, so row order is preserved.
-rule _mixcr_dominant:
-    input:
-        tsv = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.tsv",
-    output:
-        tsv      = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.dominant.tsv",
-        fasta    = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.VDJseq.dominant.fasta",
-        seq_info = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.dominant.regions.txt",
-    params:
-        script     = CFG["scripts"]["mixcr_subset_dominant"],
-        n_dominant = CFG["options"]["n_dominant"],
-    wildcard_constraints:
-        chain = '[A-Z]+'
-    shell:
-        op.as_one_line("""
-        if [ -s {input.tsv} ]; then
-            python {params.script}
-            --input {input.tsv}
-            --output_tsv {output.tsv}
-            --output_fasta {output.fasta}
-            --output_seq_info {output.seq_info}
-            --n_dominant {params.n_dominant} ;
-        else
-            touch {output.tsv} {output.fasta} {output.seq_info} ;
-        fi
-        """)
-
-
-# Symlinks the full and dominant clonotype TSVs into '99-outputs/'
 rule _mixcr_output_txt:
     input:
-        results          = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clones_{chain}.tsv",
-        dominant_results = str(rules._mixcr_dominant.output.tsv),
+        results = CFG["dirs"]["mixcr"] + "{seq_type}/{sample_id}/mixcr.{sample_id}.clonotypes.{chain}.txt"
     output:
-        results          = CFG["dirs"]["outputs"] + "txt/{seq_type}/mixcr.{sample_id}.clones_{chain}.tsv",
-        dominant_results = CFG["dirs"]["outputs"] + "txt/{seq_type}/mixcr.{sample_id}.clones_{chain}.dominant.tsv",
+        results = CFG["dirs"]["outputs"] + "txt/{seq_type}/mixcr.{sample_id}.clonotypes.{chain}.txt"
     wildcard_constraints:
         chain = '[A-Z]+'
     run:
-        op.relative_symlink(input.results,          output.results,          in_module=True)
-        op.relative_symlink(input.dominant_results, output.dominant_results, in_module=True)
-
-# Symlinks the full and dominant FASTA and seq_info files into '99-outputs/'
-rule _mixcr_output_fasta:
-    input:
-        fasta            = str(rules._mixcr_to_fasta.output.fasta),
-        seq_info         = str(rules._mixcr_to_fasta.output.seq_info),
-        dominant_fasta   = str(rules._mixcr_dominant.output.fasta),
-        dominant_seq_info = str(rules._mixcr_dominant.output.seq_info),
-    output:
-        fasta            = CFG["dirs"]["outputs"] + "fasta/{seq_type}/mixcr.{sample_id}.clones_{chain}.VDJseq.fasta",
-        seq_info         = CFG["dirs"]["outputs"] + "seq_info/{seq_type}/mixcr.{sample_id}.clones_{chain}.regions.tsv",
-        dominant_fasta   = CFG["dirs"]["outputs"] + "fasta/{seq_type}/mixcr.{sample_id}.clones_{chain}.VDJseq.dominant.fasta",
-        dominant_seq_info = CFG["dirs"]["outputs"] + "seq_info/{seq_type}/mixcr.{sample_id}.clones_{chain}.dominant.regions.tsv",
-    wildcard_constraints:
-        chain = '[A-Z]+'
-    run:
-        op.relative_symlink(input.fasta,             output.fasta,             in_module=True)
-        op.relative_symlink(input.seq_info,          output.seq_info,          in_module=True)
-        op.relative_symlink(input.dominant_fasta,    output.dominant_fasta,    in_module=True)
-        op.relative_symlink(input.dominant_seq_info, output.dominant_seq_info, in_module=True)
+        op.relative_symlink(input.results, output.results, in_module=True)
 
 # Generates the target sentinels for each run, which generate the symlinks
+
 rule _mixcr_all:
     input:
         expand(
             expand(
                 [
+                    str(rules._install_mixcr.output.complete),
                     str(rules._mixcr_output_txt.output.results),
-                    str(rules._mixcr_output_txt.output.dominant_results),
-                    str(rules._mixcr_output_fasta.output.fasta),
-                    str(rules._mixcr_output_fasta.output.dominant_fasta),
                 ],
-                zip,
+                zip,  # Run expand() with zip(), not product()
                 seq_type=CFG["samples"]["seq_type"],
                 sample_id=CFG["samples"]["sample_id"],
                 allow_missing=True),
@@ -265,6 +218,4 @@ rule _mixcr_all:
 ##### CLEANUP #####
 
 
-# Perform some clean-up tasks, including storing the module-specific
-# configuration on disk and deleting the `CFG` variable
 op.cleanup_module(CFG)

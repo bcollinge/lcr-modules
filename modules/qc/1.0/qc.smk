@@ -191,7 +191,7 @@ rule _qc_gatk_wgs:
         stdout = CFG["logs"]["gatk"] + "CollectMetrics/{seq_type}--{genome_build}/{sample_id}.CollectWgsMetrics.stdout.log",
         stderr = CFG["logs"]["gatk"] + "CollectMetrics/{seq_type}--{genome_build}/{sample_id}.CollectWgsMetrics.stderr.log"
     wildcard_constraints:
-        seq_type = "genome"
+        seq_type = "genome|lpwgs"
     params:
         opts = CFG["options"]["CollectWgsMetrics"],
         jvmheap = lambda wildcards, resources: int(resources.mem_mb * 0.8)
@@ -431,16 +431,25 @@ rule _qc_collect_metrics:
 
 
 # Combine all individual metrics into one single file
+def _qc_merge_metrics_inputs(wildcards):
+    # Restrict to samples of THIS seq_type before zipping. CFG["samples"] can be a mixed
+    # genome/capture/lpwgs table; leaving seq_type as a free wildcard would request e.g.
+    # capture--<build>/<sample>.metrix.tsv for genome-only samples (which don't exist ->
+    # _qc_input_bam KeyError). Zipping seq_type too keeps each input fully resolved.
+    # Re-fetch CFG from config: cleanup_module() deletes the module-level `CFG` name, so
+    # at DAG-eval time (input functions) it must be read back off config (as at L216/297).
+    CFG = config["lcr-modules"]["qc"]
+    s = CFG["samples"][CFG["samples"]["seq_type"] == wildcards.seq_type]
+    return expand(
+        str(rules._qc_collect_metrics.output.stat),
+        zip,
+        seq_type=s["seq_type"],
+        genome_build=s["genome_build"],
+        sample_id=s["sample_id"])
+
 rule _qc_merge_metrics:
     input:
-        expand(
-            [
-                str(rules._qc_collect_metrics.output.stat)
-            ],
-            zip,
-            genome_build=CFG["samples"]["genome_build"],
-            sample_id=CFG["samples"]["sample_id"],
-            allow_missing = True)
+        _qc_merge_metrics_inputs
     output:
         CFG["dirs"]["aggregated_metrics"] + "{seq_type}/master_qc_metrics_output.tsv"
     shell:
