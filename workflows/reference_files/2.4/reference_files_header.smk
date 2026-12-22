@@ -130,8 +130,7 @@ wildcard_constraints:
     star_version = TOOL_VERSIONS["star"],
     gencode_release = "|".join(config["wildcard_values"]["gencode_release"]),
     dbsnp_build = "|".join(config["wildcard_values"]["dbsnp_build"]),
-    rm_version = "|".join(config["wildcard_values"]["rm_version"]),
-    capture_space = "|".join(config["capture_space"].keys())
+    rm_version = "|".join(config["wildcard_values"]["rm_version"])
 
 
 ##### CHROMOSOME MAPPINGS #####
@@ -341,158 +340,6 @@ rule download_af_only_gnomad_vcf:
         fi
         """)
 
-
-# Native GRCh38 gnomAD v4.1 genomes, reduced to INFO/AF (all FILTERs kept; records without AF or with AF 0 dropped,
-# since AF 0 gives Mutect2 an infinite POPAF).
-# Per-chromosome parts already reduced this way are read from config["gnomad_v4_local_parts"] when set.
-rule download_gnomad_v4_af_vcf:
-    output:
-        vcf = "downloads/gnomad/gnomad.genomes.v4.1.af.{version}.vcf"
-    log:
-        "downloads/gnomad/gnomad.genomes.v4.1.af.{version}.vcf.log"
-    params:
-        provider = lambda w: {"grch38": "ucsc"}[w.version],
-        url = "https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/genomes/gnomad.genomes.v4.1.sites",
-        local = config.get("gnomad_v4_local_parts", ""),
-        parts = "downloads/gnomad/gnomad.genomes.v4.1.af.parts"
-    conda: CONDA_ENVS["bcftools"]
-    container: CONTAINER_ENVS["bcftools"]
-    shell:
-        op.as_one_line("""
-        mkdir -p {params.parts} &&
-        for c in $(seq 1 22) X Y; do
-            if [ -s "{params.local}/chr$c.af.vcf.gz" ]; then
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/chr$c.vcf.gz {params.local}/chr$c.af.vcf.gz 2>> {log};
-            else
-                curl -sSf {params.url}.chr$c.vcf.bgz 2>> {log}
-                    |
-                bcftools annotate -x '^INFO/AF' 2>> {log}
-                    |
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/chr$c.vcf.gz 2>> {log};
-            fi || exit 1;
-        done &&
-        bcftools concat $(for c in $(seq 1 22) X Y; do echo {params.parts}/chr$c.vcf.gz; done) -Ov -o {output.vcf} 2>> {log} &&
-        rm -r {params.parts}
-        """)
-
-# Native GRCh38 gnomAD v4.1 joint (genomes + exomes), INFO/AF_joint kept as AF (all FILTERs kept; records without AF
-# or with AF 0 dropped). Per-chromosome parts already reduced this way are read from config["gnomad_v4_joint_local_parts"]
-# (chr<chrom>.af.vcf.gz) when set.
-rule download_gnomad_v4_joint_af_vcf:
-    output:
-        vcf = "downloads/gnomad/gnomad.joint.v4.1.af.{version}.vcf"
-    log:
-        "downloads/gnomad/gnomad.joint.v4.1.af.{version}.vcf.log"
-    params:
-        provider = lambda w: {"grch38": "ucsc"}[w.version],
-        url = "https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/joint/gnomad.joint.v4.1.sites",
-        local = config.get("gnomad_v4_joint_local_parts", ""),
-        parts = "downloads/gnomad/gnomad.joint.v4.1.af.parts"
-    conda: CONDA_ENVS["bcftools"]
-    container: CONTAINER_ENVS["bcftools"]
-    shell:
-        op.as_one_line("""
-        mkdir -p {params.parts} &&
-        for c in $(seq 1 22) X Y; do
-            if [ -s "{params.local}/chr$c.af.vcf.gz" ]; then
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/chr$c.vcf.gz {params.local}/chr$c.af.vcf.gz 2>> {log};
-            else
-                curl -sSf {params.url}.chr$c.vcf.bgz 2>> {log}
-                    |
-                bcftools annotate -x '^INFO/AF_joint' 2>> {log}
-                    |
-                sed -e 's/^##INFO=<ID=AF_joint,/##INFO=<ID=AF,/' -e 's/\\tAF_joint=/\\tAF=/'
-                    |
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/chr$c.vcf.gz 2>> {log};
-            fi || exit 1;
-        done &&
-        bcftools concat $(for c in $(seq 1 22) X Y; do echo {params.parts}/chr$c.vcf.gz; done) -Ov -o {output.vcf} 2>> {log} &&
-        rm -r {params.parts}
-        """)
-
-# Native GRCh37 gnomAD v2.1.1 genomes, reduced to INFO/AF (all FILTERs kept; records without AF or with AF 0 dropped).
-# The genomes release has no chrY file. Per-chromosome parts already reduced to INFO/AF are read from
-# config["gnomad_v2_local_parts"] when set.
-rule download_gnomad_v2_af_vcf:
-    output:
-        vcf = "downloads/gnomad/gnomad.genomes.r2.1.1.af.{version}.vcf"
-    log:
-        "downloads/gnomad/gnomad.genomes.r2.1.1.af.{version}.vcf.log"
-    params:
-        provider = lambda w: {"grch37": "ensembl"}[w.version],
-        url = "https://storage.googleapis.com/gcp-public-data--gnomad/release/2.1.1/vcf/genomes/gnomad.genomes.r2.1.1.sites",
-        local = config.get("gnomad_v2_local_parts", ""),
-        parts = "downloads/gnomad/gnomad.genomes.r2.1.1.af.parts"
-    conda: CONDA_ENVS["bcftools"]
-    container: CONTAINER_ENVS["bcftools"]
-    shell:
-        op.as_one_line("""
-        mkdir -p {params.parts} &&
-        for c in $(seq 1 22) X; do
-            if [ -s "{params.local}/$c.af.vcf.gz" ]; then
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/$c.vcf.gz {params.local}/$c.af.vcf.gz 2>> {log};
-            else
-                curl -sSf {params.url}.$c.vcf.bgz 2>> {log}
-                    |
-                bcftools annotate -x '^INFO/AF' 2>> {log}
-                    |
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/$c.vcf.gz 2>> {log};
-            fi || exit 1;
-        done &&
-        bcftools concat $(for c in $(seq 1 22) X; do echo {params.parts}/$c.vcf.gz; done) -Ov -o {output.vcf} 2>> {log} &&
-        rm -r {params.parts}
-        """)
-
-# Native GRCh37 gnomAD v2.1.1 genomes + exomes combined by allele, AN-weighted: AC and AN summed per chrom/pos/ref/alt
-# over both releases (an allele absent from one adds 0 to both), AF = AC/AN, reduced to INFO/AF (all FILTERs kept;
-# records without AF or with AF 0 dropped). Per-chromosome parts already built this way are read from
-# config["gnomad_v2_anw_local_parts"] (<chrom>.vcf.gz) when set.
-rule download_gnomad_v2_anw_af_vcf:
-    output:
-        vcf = "downloads/gnomad/gnomad.genomes_exomes.r2.1.1.anw.af.{version}.vcf"
-    log:
-        "downloads/gnomad/gnomad.genomes_exomes.r2.1.1.anw.af.{version}.vcf.log"
-    params:
-        provider = lambda w: {"grch37": "ensembl"}[w.version],
-        url = "https://storage.googleapis.com/gcp-public-data--gnomad/release/2.1.1/vcf",
-        local = config.get("gnomad_v2_anw_local_parts", ""),
-        parts = "downloads/gnomad/gnomad.genomes_exomes.r2.1.1.anw.af.parts"
-    conda: CONDA_ENVS["bcftools"]
-    container: CONTAINER_ENVS["bcftools"]
-    shell:
-        op.as_one_line("""
-        mkdir -p {params.parts} &&
-        for c in $(seq 1 22) X; do
-            if [ -s "{params.local}/$c.vcf.gz" ]; then
-                bcftools annotate -x '^INFO/AF' {params.local}/$c.vcf.gz 2>> {log}
-                    |
-                bcftools view -e 'INFO/AF="." || INFO/AF=0' -Oz -o {params.parts}/$c.vcf.gz 2>> {log};
-            else
-                for s in genomes exomes; do
-                    curl -sSf {params.url}/$s/gnomad.$s.r2.1.1.sites.$c.vcf.bgz 2>> {log}
-                        |
-                    bcftools norm -m -any 2>> {log}
-                        |
-                    bcftools query -f '%CHROM\\t%POS\\t%REF\\t%ALT\\t%INFO/AC\\t%INFO/AN\\n' 2>> {log};
-                done
-                    |
-                awk -F'\\t' 'BEGIN{{OFS="\\t"}} {{k=$2"\\t"$3"\\t"$4; ac[k]+=($5=="."?0:$5); an[k]+=($6=="."?0:$6)}}
-                    END{{for (k in ac) if (an[k] > 0 && ac[k] > 0) {{split(k, a, "\\t"); print a[1], a[2], a[3], ac[k]/an[k]}}}}'
-                    |
-                sort -k1,1n -k2,2 -k3,3
-                    |
-                awk -v c=$c 'BEGIN{{OFS="\\t"; print "##fileformat=VCFv4.2";
-                    print "##INFO=<ID=AF,Number=A,Type=Float,Description=\\"AC/AN, gnomAD v2.1.1 genomes + exomes\\">";
-                    print "#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO"}}
-                    {{print c, $1, ".", $2, $3, ".", ".", "AF="sprintf("%.6g", $4)}}'
-                    |
-                bcftools view -Oz -o {params.parts}/$c.vcf.gz 2>> {log};
-            fi || exit 1;
-        done &&
-        bcftools concat $(for c in $(seq 1 22) X; do echo {params.parts}/$c.vcf.gz; done) -Ov -o {output.vcf} 2>> {log} &&
-        rm -r {params.parts}
-        """)
-
 rule download_mutect2_pon:
     output:
         vcf = "downloads/mutect2/mutect2_pon.{version}.vcf"
@@ -597,7 +444,7 @@ def get_matching_download_rules(file):
         # At least one output file should produce
         num_matches = []
         for output_file in r.output:
-            if rule_name != "download_capspace_bed" and rule_name != "download_baitspace_bed":  # Workaround since we don't really care about the provider for the capture space
+            if rule_name != "download_capspace_bed":  # Workaround since we don't really care about the provider for the capture space
                 assert "{version}" in output_file, (
                     f"The `{rule_name}` download rule doesn't have a `{{version}}` "
                     f"wildcard in the output file ('{output_file}')."
@@ -739,55 +586,6 @@ rule add_remove_chr_prefix_bed:
                 if not add_chr and not line.startswith("chr"):
                     # We were asked to remove a chr prefix, but there isn't one
                     raise AttributeError("I was asked to remove a \'chr\' prefix \'%s\', but it isn't chr prefixed on line %s" % (input.capture_bed, line))
-
-                if add_chr:
-                    line = "chr" + line
-                else:
-                    line = line.replace("chr", "")
-
-                o.write(line)
-
-rule download_baitspace_bed:
-    output:
-        baits_bed = "downloads/capture_space/{capture_space}.baits.{genome_build}.bed"
-    log:
-        "downloads/capture_space/{capture_space}.baits.{genome_build}.bed.log"
-    params:
-        path = lambda w: config["capture_space"][w.capture_space]["baits_bed_file"] if "baits_bed_file" in config["capture_space"][w.capture_space] else config["capture_space"][w.capture_space]["baits_bed_url"],
-        provider = lambda w: config["capture_space"][w.capture_space]["provider"]
-    shell:
-        op.as_one_line("""
-        if [ -e {params.path} ]; then
-            cat {params.path} > {output.baits_bed} 2> {log};
-        else
-            curl -L {params.path} > {output.baits_bed} 2> {log};
-        fi
-        """)
-
-rule add_remove_chr_prefix_baits_bed:
-    input:
-        baits_bed = rules.download_baitspace_bed.output.baits_bed
-    output:
-        converted_baits_bed = "downloads/capture_space/{capture_space}.baits.{genome_build}.{chr_status}.bed"
-    run:
-        # Converts the specified BED file and adds/removes chr prefixes
-        if wildcards.chr_status == "chr":  # i.e. we need to add a chr prefix
-            add_chr = True
-        else:
-            add_chr = False
-
-        # Process the BED file
-        with open(input.baits_bed) as f, open(output.converted_baits_bed, "w") as o:
-            i = 0
-            for line in f:
-                i += 1
-                # Make sure that this BED entry is chr-prefixed or not
-                if add_chr and line.startswith("chr"):
-                    # We were asked to add a chr prefix, but one already exists
-                    raise AttributeError("I was asked to add a \'chr\' prefix to \'%s\', but that BED is already \'chr\' prefixed on line %s" % (input.baits_bed, line))
-                if not add_chr and not line.startswith("chr"):
-                    # We were asked to remove a chr prefix, but there isn't one
-                    raise AttributeError("I was asked to remove a \'chr\' prefix \'%s\', but it isn't chr prefixed on line %s" % (input.baits_bed, line))
 
                 if add_chr:
                     line = "chr" + line

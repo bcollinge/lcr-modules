@@ -23,9 +23,7 @@ import glob as glob
 CFG = op.setup_module(
     name = "vcf2maf",
     version = "1.3",
-    subdirectories = ["inputs","decompressed","vcf2maf","crossmap", "normalize"]
-        + (["second_cut"] if config["lcr-modules"]["vcf2maf"].get("options", {}).get("second_cut", {}).get("enabled", False) else [])
-        + ["outputs"]
+    subdirectories = ["inputs","decompressed","vcf2maf","crossmap", "normalize", "crossmap_gnomad_filter", "outputs"]
 )
 
 # Define rules to be run locally when using a compute cluster
@@ -99,37 +97,16 @@ rule _vcf2maf_input_bam:
         op.absolute_symlink(input.bam, output.bam)
         op.absolute_symlink(input.bai, output.bai)
 
-# Normalized gnomAD sites VCF stem per genome build (options.gnomad_resource); unlisted builds use
-# af-only-gnomad.normalized.
-def _vcf2maf_normalized_gnomad(wildcards, stems=dict(CFG["options"].get("gnomad_resource", {}))):
-    stem = stems.get(wildcards.genome_build, "af-only-gnomad.normalized")
-    return reference_files(f"genomes/{wildcards.genome_build}/variation/{stem}.{wildcards.genome_build}.vcf.gz")
-
-_VCF2MAF_CALLSIDE = CFG["options"].get("gnomad_callside", False)
-
-# Writes the input VCF with INFO/gnomADg_AF to {output.vcf}. With options.gnomad_callside, a split, left-aligned copy of
-# the calls (MNVs also split with options.gnomad_atomize) is looked up by exact allele and the AF written back onto the
-# original records, 0 when absent.
-def _vcf2maf_gnomad_cmd(wildcards, input, output, threads, src_dir=CFG["inputs"]["src_dir"],
-                        atomize=int(bool(CFG["options"].get("gnomad_atomize", False)))):
-    if not _VCF2MAF_CALLSIDE:
-        return f'bcftools annotate --threads {threads} -a {input.normalized_gnomad} {input.vcf} -c "INFO/gnomADg_AF:=INFO/AF" -o {output.vcf}'
-    return (f"bash {src_dir}/gnomad_lookup.sh {input.vcf} {input.fasta} {input.normalized_gnomad} "
-            f"gnomADg_AF {atomize} {output.vcf}.tmp > {output.vcf}")
-
 rule _vcf2maf_annotate_gnomad:
     input:
         vcf = str(rules._vcf2maf_input_vcf.output.vcf_gz),
-        normalized_gnomad = _vcf2maf_normalized_gnomad,
-        fasta = lambda w: reference_files(f"genomes/{w.genome_build}/genome_fasta/genome.fa") if _VCF2MAF_CALLSIDE else []
+        normalized_gnomad = lambda w: reference_files(op.switch_on_wildcard("genome_build", config["lcr-modules"]["vcf2maf"]["switches"]["gnomad"])(w))
     output:
         vcf = temp(CFG["dirs"]["decompressed"] + "{seq_type}--{genome_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.annotated.vcf")
-    params:
-        gnomad_cmd = _vcf2maf_gnomad_cmd
     conda:
-        CFG["conda_envs"]["bcftools_lookup" if _VCF2MAF_CALLSIDE else "bcftools"]
+        CFG["conda_envs"]["bcftools"]
     container:
-        CFG["container_envs"]["bcftools_lookup"] if _VCF2MAF_CALLSIDE else "docker://quay.io/biocontainers/bcftools:1.10.2--h4f4756c_3"
+        "docker://quay.io/biocontainers/bcftools:1.10.2--h4f4756c_3"
     resources:
         **CFG["resources"]["annotate"]
     threads:
@@ -139,7 +116,7 @@ rule _vcf2maf_annotate_gnomad:
     group: "vcf_and_annotate"
     shell:
         op.as_one_line("""
-        {params.gnomad_cmd}
+        bcftools annotate --threads {threads} -a {input.normalized_gnomad} {input.vcf} -c "INFO/gnomADg_AF:=INFO/AF" -o {output.vcf}
         """)
 
 rule _vcf2maf_run:
@@ -219,14 +196,13 @@ rule _vcf2maf_gnomad_filter_maf:
         dropped_maf = CFG["dirs"]["vcf2maf"] + "{seq_type}--{genome_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.gnomad_filtered.dropped.maf.gz"
     params:
         opts = CFG["options"]["gnomAD_cutoff"],
-        mnv_opts = CFG["options"].get("mnv_gnomad_cutoff") or CFG["options"]["gnomAD_cutoff"],
         temp_file = CFG["dirs"]["vcf2maf"] + "{seq_type}--{genome_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.gnomad_filtered.dropped.maf"
     wildcard_constraints:
         base_name = CFG["vcf_base_name"],
         maf = "maf"
     shell:
         op.as_one_line("""
-        cat {input.maf} | perl -lane 'next if /^(!?#)/; my @cols = split /\t/; my $cut = $cols[9] =~ /^(DNP|TNP|ONP)$/ ? {params.mnv_opts} : {params.opts}; @AF_all =split/,/, $cols[114]; $skip=0; for(@AF_all){{$skip++ if $_ > $cut}} if ($skip) {{print STDERR;}} else {{print;}};' > {output.maf} 2>{params.temp_file}
+        cat {input.maf} | perl -lane 'next if /^(!?#)/; my @cols = split /\t/; @AF_all =split/,/, $cols[114]; $skip = $AF_all[$cols[57] - 1] > {params.opts}; if ($skip) {{print STDERR;}} else {{print;}};' > {output.maf} 2>{params.temp_file}
             &&
         gzip {params.temp_file}
             &&
@@ -485,71 +461,80 @@ rule _vcf2maf_reannotate:
         """)
 
 
-_VCF2MAF_SECOND_CUT = CFG["options"].get("second_cut", {}).get("enabled", False)
-_VCF2MAF_SECOND_CUT_KEEP = CFG["options"].get("second_cut", {}).get("keep_lookup", False)
+_VCF2MAF_CROSSMAP_GNOMAD_FILTER = CFG["options"]["crossmap_gnomad_filter"]["enabled"]
 
-# Second cut (options.second_cut): projected MAF rows looked up by exact allele in the landing build's release; rows with
-# AF above the cut-off move to a dropped MAF. Native MAFs are not touched.
-if _VCF2MAF_SECOND_CUT:
-    def _vcf2maf_second_cut_release(wildcards, releases=dict(CFG["options"]["second_cut"].get("release", {}))):
-        r = releases[wildcards.target_build]
-        return {"gnomad": reference_files(f"genomes/{r['build']}/variation/{r['stem']}.{r['build']}.vcf.gz"),
-                "fasta": reference_files(f"genomes/{r['build']}/genome_fasta/genome.fa")}
+# CrossMap gnomAD filter (options.crossmap_gnomad_filter): each CrossMap output MAF is looked up by exact allele in the
+# target_build gnomAD release; rows with AF above the cut-off move to a dropped MAF. MAFs in the source genome version are
+# not touched.
+if _VCF2MAF_CROSSMAP_GNOMAD_FILTER:
+    for _key in ["gnomad", "fasta"]:
+        assert set(CFG["switches"]["crossmap_gnomad_filter"][_key]) >= {"hg38", "hg19"}, (
+            f"vcf2maf options.crossmap_gnomad_filter is enabled: switches.crossmap_gnomad_filter.{_key} needs hg38 and hg19 entries"
+        )
 
-    rule _vcf2maf_second_cut_vcf:
+    rule _vcf2maf_crossmap_gnomad_filter_vcf:
         input:
-            unpack(_vcf2maf_second_cut_release),
+            fasta = lambda w: reference_files(op.switch_on_wildcard("target_build", config["lcr-modules"]["vcf2maf"]["switches"]["crossmap_gnomad_filter"]["fasta"])(w)),
             maf = str(rules._vcf2maf_reannotate.output.maf)
         output:
-            vcf = CFG["dirs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.rows.vcf" if _VCF2MAF_SECOND_CUT_KEEP else temp(CFG["dirs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.rows.vcf")
+            vcf = temp(CFG["dirs"]["crossmap_gnomad_filter"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.rows.vcf")
         log:
-            stderr = CFG["logs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.rows.stderr.log"
+            stderr = CFG["logs"]["crossmap_gnomad_filter"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.rows.stderr.log"
         params:
-            script = CFG["inputs"]["src_dir"] + "/maf_rows_to_vcf.py"
+            script = CFG["inputs"]["maf_rows_to_vcf"]
+        threads:
+            CFG["threads"]["crossmap_gnomad_filter_vcf"]
+        resources:
+            **CFG["resources"]["crossmap_gnomad_filter_vcf"]
         conda:
             CFG["conda_envs"]["pysam"]
+        container:
+            None
         wildcard_constraints:
             target_build = "hg38|hg19",
             base_name = CFG["vcf_base_name"]
         shell:
             "python {params.script} {input.maf} {input.fasta} {output.vcf} 2> {log.stderr}"
 
-    rule _vcf2maf_second_cut:
+    rule _vcf2maf_crossmap_gnomad_filter:
         input:
-            unpack(_vcf2maf_second_cut_release),
+            gnomad = lambda w: reference_files(op.switch_on_wildcard("target_build", config["lcr-modules"]["vcf2maf"]["switches"]["crossmap_gnomad_filter"]["gnomad"])(w)),
             maf = str(rules._vcf2maf_reannotate.output.maf),
-            vcf = str(rules._vcf2maf_second_cut_vcf.output.vcf)
+            vcf = str(rules._vcf2maf_crossmap_gnomad_filter_vcf.output.vcf)
         output:
-            maf = temp(CFG["dirs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.kept.{maf}"),
-            dropped = CFG["dirs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.dropped.{maf}",
-            **({"af": CFG["dirs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.kept.{maf}.af.tsv"} if _VCF2MAF_SECOND_CUT_KEEP else {})
+            maf = temp(CFG["dirs"]["crossmap_gnomad_filter"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.gnomad_filtered.{filter}.{maf}"),
+            dropped = CFG["dirs"]["crossmap_gnomad_filter"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.gnomad_filtered.{filter}.dropped.{maf}"
         log:
-            stderr = CFG["logs"]["second_cut"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.second_cut.stderr.log"
+            stderr = CFG["logs"]["crossmap_gnomad_filter"] + "{seq_type}--{target_build}/{tumour_id}--{normal_id}--{pair_status}/{base_name}.{filter}.{maf}.crossmap_gnomad_filter.stderr.log"
         params:
-            cutoff = CFG["options"]["second_cut"].get("cutoff", 0.001),
-            atomize = int(bool(CFG["options"].get("gnomad_atomize", False))),
-            lookup = CFG["inputs"]["src_dir"] + "/gnomad_lookup.sh",
-            rm_af = lambda wildcards, output: "" if _VCF2MAF_SECOND_CUT_KEEP else f"&& rm {output.maf}.af.tsv"
+            cutoff = CFG["options"]["crossmap_gnomad_filter"]["cutoff"],
+            script = CFG["inputs"]["split_maf_by_af"]
+        threads:
+            CFG["threads"]["crossmap_gnomad_filter"]
+        resources:
+            **CFG["resources"]["crossmap_gnomad_filter"]
         conda:
-            CFG["conda_envs"]["bcftools_lookup"]
+            CFG["conda_envs"]["bcftools"]
         container:
-            CFG["container_envs"]["bcftools_lookup"]
+            CFG["container_envs"]["bcftools"]
         wildcard_constraints:
             target_build = "hg38|hg19",
             base_name = CFG["vcf_base_name"]
         shell:
             op.as_one_line("""
-            bash {params.lookup} {input.vcf} {input.fasta} {input.gnomad} SC_AF {params.atomize} {output.maf}.lookup_tmp 2> {log.stderr}
-                |
-            bcftools query -f '%ID\\t%INFO/SC_AF\\n' > {output.maf}.af.tsv 2>> {log.stderr}
+            bcftools view -Oz -o {output.maf}.rows.vcf.gz {input.vcf} 2> {log.stderr}
                 &&
-            awk -F'\\t' -v c={params.cutoff} -v d={output.dropped} 'BEGIN{{OFS="\\t"}}
-                NR==FNR {{m=0; k=split($2, v, ","); for (i=1; i<=k; i++) if (v[i]+0 > m) m=v[i]+0; af[$1]=m; next}}
-                /^#/ {{print; print > d; next}}
-                !h {{print; print > d; h=1; next}}
-                {{n++; if ((n in af) && af[n] > c) print > d; else print}}'
-                {output.maf}.af.tsv {input.maf} > {output.maf}
-            {params.rm_af}
+            bcftools index -t {output.maf}.rows.vcf.gz 2>> {log.stderr}
+                &&
+            bcftools annotate -a {input.gnomad} -c INFO/AF {output.maf}.rows.vcf.gz 2>> {log.stderr}
+                |
+            bcftools query -f '%ID\\t%INFO/AF\\n' > {output.maf}.af.tsv 2>> {log.stderr}
+                &&
+            rm {output.maf}.rows.vcf.gz {output.maf}.rows.vcf.gz.tbi
+                &&
+            awk -v c={params.cutoff} -v d={output.dropped} -f {params.script} {output.maf}.af.tsv {input.maf} > {output.maf} 2>> {log.stderr}
+                &&
+            rm {output.maf}.af.tsv
             """)
 
 def get_normalize_input(wildcards, todo_only = False):
@@ -589,7 +574,7 @@ def get_normalize_input(wildcards, todo_only = False):
         # Source doesn't match. CrossMap and normalization necessary.
         target_build = "hg38" if new_genome_version == "grch38" else "hg19"
         maf = expand(
-            rules._vcf2maf_second_cut.output.maf if _VCF2MAF_SECOND_CUT else rules._vcf2maf_reannotate.output.maf,
+            rules._vcf2maf_crossmap_gnomad_filter.output.maf if _VCF2MAF_CROSSMAP_GNOMAD_FILTER else rules._vcf2maf_reannotate.output.maf,
             target_build = target_build,
             allow_missing = True
         )
